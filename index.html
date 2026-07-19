@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>絵文字避けゲー</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0b1020;
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  /* 画面全体を覆い、iOS のノッチ/ホームバー領域を safe-area で避ける */
+  #stage {
+    position: fixed;
+    inset: 0;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game" aria-label="絵文字避けゲーム: 絵文字を左右に動かして落ちてくる障害物を避ける">
+    このブラウザは Canvas に対応していません。
+  </canvas>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  // ==========================================================================
+  // 定数（マジックナンバー禁止。調整はすべてここで行う）
+  // ==========================================================================
+
+  var STATE = Object.freeze({
+    TITLE: 'title',
+    PLAYING: 'playing',
+    GAMEOVER: 'gameover'
+  });
+
+  // iOS Safari の Canvas は sans-serif から Apple Color Emoji へ自動フォールバック
+  // しないため、絵文字を描く ctx.font には必ずこのスタックを使う（architecture.md 原則 4）。
+  var EMOJI_FONT_STACK = '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+
+  var PLAYER_EMOJI = '🏃';
+  var PLAYER_FONT_SIZE = 44; // px
+  var PLAYER_RADIUS = 22; // 当たり判定半径(px, CSS座標系)
+  var PLAYER_BOTTOM_MARGIN = 90; // 画面下端からプレイヤー中心までの距離(px)
+  var PLAYER_FOLLOW_RATE = 0.35; // 1/60秒あたりにポインタへ追従する割合(0-1)
+
+  var OBSTACLE_EMOJIS = ['🪨', '💣', '☄️', '🔥'];
+  var OBSTACLE_FONT_SIZE = 40; // px
+  var OBSTACLE_RADIUS = 20; // 当たり判定半径(px)
+  var OBSTACLE_SPEED_MIN = 160; // px/s（開始時の落下速度）
+  var OBSTACLE_SPEED_MAX = 480; // px/s（最終的な落下速度）
+  var OBSTACLE_SPEED_VARIANCE = 0.3; // 個体差(±)
+  var SPAWN_INTERVAL_MAX = 1.0; // s（開始時の出現間隔）
+  var SPAWN_INTERVAL_MIN = 0.28; // s（最短の出現間隔）
+  var DIFFICULTY_RAMP_SECONDS = 45; // このくらいの時間をかけて最大難度に達する
+
+  var SCORE_PER_SECOND = 10; // 生存時間によるスコア/秒
+  var SCORE_PER_DODGE = 5; // 障害物1個回避ごとのスコア
+
+  var MAX_DELTA_TIME = 0.1; // タブ非アクティブ復帰時などの大ジャンプ防止(s)
+
+  var RETRY_BUTTON_WIDTH = 220;
+  var RETRY_BUTTON_HEIGHT = 64;
+  var RETRY_BUTTON_Y_RATIO = 0.62; // 画面高さに対するボタン上端の位置
+
+  // ==========================================================================
+  // DOM / Canvas
+  // ==========================================================================
+
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+
+  var cssWidth = 0;
+  var cssHeight = 0;
+
+  function resizeCanvas() {
+    var rect = canvas.getBoundingClientRect();
+    cssWidth = rect.width;
+    cssHeight = rect.height;
+
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(cssWidth * dpr));
+    canvas.height = Math.max(1, Math.round(cssHeight * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // リサイズ/回転後もプレイヤー・障害物が画面内に収まるよう補正する
+    var minX = PLAYER_RADIUS;
+    var maxX = Math.max(minX, cssWidth - PLAYER_RADIUS);
+    player.y = cssHeight - PLAYER_BOTTOM_MARGIN;
+    player.x = clamp(player.x, minX, maxX);
+    player.targetX = clamp(player.targetX, minX, maxX);
+
+    for (var i = 0; i < obstacles.length; i++) {
+      var o = obstacles[i];
+      var oMax = Math.max(o.radius, cssWidth - o.radius);
+      o.x = clamp(o.x, o.radius, oMax);
+    }
+  }
+
+  window.addEventListener('resize', resizeCanvas);
+  window.addEventListener('orientationchange', function () {
+    // iOS は回転直後に viewport 寸法が確定していないことがあるため少し待つ
+    setTimeout(resizeCanvas, 150);
+  });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', resizeCanvas);
+  }
+
+  canvas.addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+  });
+
+  // ==========================================================================
+  // Web Audio（プロシージャル SE）
+  // ==========================================================================
+
+  var audioCtx = null;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      var AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) {
+        return;
+      }
+      audioCtx = new AudioContextClass();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume()['catch'](function () {});
+    }
+  }
+
+  function playTone(options) {
+    if (!audioCtx) {
+      return;
+    }
+    var now = audioCtx.currentTime;
+    var osc = audioCtx.createOscillator();
+    var gain = audioCtx.createGain();
+
+    osc.type = options.type;
+    osc.frequency.setValueAtTime(options.freq, now);
+    if (options.freqEnd !== undefined) {
+      osc.frequency.linearRampToValueAtTime(options.freqEnd, now + options.duration);
+    }
+
+    gain.gain.setValueAtTime(options.volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + options.duration);
+
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + options.duration + 0.02);
+  }
+
+  function playStartSound() {
+    playTone({ freq: 440, freqEnd: 880, duration: 0.18, type: 'triangle', volume: 0.25 });
+  }
+
+  function playHitSound() {
+    playTone({ freq: 220, freqEnd: 60, duration: 0.35, type: 'sawtooth', volume: 0.3 });
+  }
+
+  function playDodgeSound() {
+    playTone({ freq: 660, freqEnd: 990, duration: 0.08, type: 'sine', volume: 0.12 });
+  }
+
+  // ==========================================================================
+  // ゲーム状態
+  // ==========================================================================
+
+  var state = STATE.TITLE;
+  var player = { x: 0, y: 0, targetX: 0 };
+  var obstacles = []; // { x, y, radius, emoji, speed }
+  var elapsedTime = 0;
+  var score = 0;
+  var dodgeCount = 0;
+  var spawnTimer = 0;
+
+  var pointerId = null;
+  var pointerActive = false;
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function resetGame() {
+    obstacles = [];
+    elapsedTime = 0;
+    score = 0;
+    dodgeCount = 0;
+    spawnTimer = 0;
+    pointerActive = false;
+    pointerId = null;
+
+    player.x = cssWidth / 2;
+    player.targetX = player.x;
+    player.y = cssHeight - PLAYER_BOTTOM_MARGIN;
+  }
+
+  function startGame() {
+    resetGame();
+    state = STATE.PLAYING;
+    playStartSound();
+  }
+
+  function triggerGameOver() {
+    state = STATE.GAMEOVER;
+    pointerActive = false;
+    playHitSound();
+  }
+
+  // ==========================================================================
+  // 入力（ポインタイベントでタッチドラッグ/スワイプ/マウスを統一的に扱う）
+  // ==========================================================================
+
+  function getRelativePos(e) {
+    var rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  function getRetryButtonRect() {
+    return {
+      x: cssWidth / 2 - RETRY_BUTTON_WIDTH / 2,
+      y: cssHeight * RETRY_BUTTON_Y_RATIO,
+      width: RETRY_BUTTON_WIDTH,
+      height: RETRY_BUTTON_HEIGHT
+    };
+  }
+
+  function isInsideRect(x, y, rect) {
+    return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+  }
+
+  function onPointerDown(e) {
+    if (e.button !== undefined && e.button > 0) {
+      return; // 右クリック等は無視
+    }
+    e.preventDefault();
+
+    var pos = getRelativePos(e);
+
+    if (state === STATE.TITLE) {
+      ensureAudio(); // 「タップしてスタート」ゲート: 初回タップ内で生成・resume
+      startGame();
+      return;
+    }
+
+    if (state === STATE.GAMEOVER) {
+      if (isInsideRect(pos.x, pos.y, getRetryButtonRect())) {
+        ensureAudio();
+        startGame();
+      }
+      return;
+    }
+
+    // プレイ中: ドラッグ開始
+    pointerActive = true;
+    pointerId = e.pointerId;
+    player.targetX = pos.x;
+    if (canvas.setPointerCapture) {
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (err) {
+        // 一部ブラウザで無効な pointerId の場合は無視して続行
+      }
+    }
+  }
+
+  function onPointerMove(e) {
+    if (state !== STATE.PLAYING || !pointerActive || e.pointerId !== pointerId) {
+      return;
+    }
+    e.preventDefault();
+    player.targetX = getRelativePos(e).x;
+  }
+
+  function onPointerUp(e) {
+    if (e.pointerId === pointerId) {
+      pointerActive = false;
+      pointerId = null;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  canvas.addEventListener('pointermove', onPointerMove);
+  canvas.addEventListener('pointerup', onPointerUp);
+  canvas.addEventListener('pointercancel', onPointerUp);
+
+  // ==========================================================================
+  // 更新
+  // ==========================================================================
+
+  function spawnObstacle(speed) {
+    var radius = OBSTACLE_RADIUS;
+    var x = clamp(Math.random() * cssWidth, radius, Math.max(radius, cssWidth - radius));
+    var emoji = OBSTACLE_EMOJIS[Math.floor(Math.random() * OBSTACLE_EMOJIS.length)];
+    var variedSpeed = speed * (1 - OBSTACLE_SPEED_VARIANCE / 2 + Math.random() * OBSTACLE_SPEED_VARIANCE);
+    obstacles.push({ x: x, y: -radius, radius: radius, emoji: emoji, speed: variedSpeed });
+  }
+
+  function isColliding(a, b) {
+    var dx = a.x - b.x;
+    var dy = a.y - b.y;
+    var minDist = PLAYER_RADIUS + b.radius;
+    return dx * dx + dy * dy < minDist * minDist;
+  }
+
+  function update(dt) {
+    if (state !== STATE.PLAYING) {
+      return;
+    }
+
+    elapsedTime += dt;
+
+    // ポインタ位置へフレームレート非依存に追従
+    var followFactor = 1 - Math.pow(1 - PLAYER_FOLLOW_RATE, dt * 60);
+    player.x += (player.targetX - player.x) * followFactor;
+    var minX = PLAYER_RADIUS;
+    var maxX = Math.max(minX, cssWidth - PLAYER_RADIUS);
+    player.x = clamp(player.x, minX, maxX);
+
+    var difficulty = Math.min(1, elapsedTime / DIFFICULTY_RAMP_SECONDS);
+    var spawnInterval = lerp(SPAWN_INTERVAL_MAX, SPAWN_INTERVAL_MIN, difficulty);
+    var obstacleSpeed = lerp(OBSTACLE_SPEED_MIN, OBSTACLE_SPEED_MAX, difficulty);
+
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      spawnObstacle(obstacleSpeed);
+      spawnTimer += spawnInterval;
+    }
+
+    for (var i = obstacles.length - 1; i >= 0; i--) {
+      var obstacle = obstacles[i];
+      obstacle.y += obstacle.speed * dt;
+
+      if (isColliding(player, obstacle)) {
+        obstacles.splice(i, 1);
+        triggerGameOver();
+        return; // 状態遷移したので今フレームの残り処理は打ち切る
+      }
+
+      if (obstacle.y - obstacle.radius > cssHeight) {
+        obstacles.splice(i, 1);
+        dodgeCount += 1;
+        score += SCORE_PER_DODGE;
+        playDodgeSound();
+      }
+    }
+
+    score += dt * SCORE_PER_SECOND;
+  }
+
+  // ==========================================================================
+  // 描画
+  // ==========================================================================
+
+  function drawBackground() {
+    var gradient = ctx.createLinearGradient(0, 0, 0, cssHeight);
+    gradient.addColorStop(0, '#101833');
+    gradient.addColorStop(1, '#1c2b52');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, cssWidth, cssHeight);
+  }
+
+  function drawHud() {
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('スコア: ' + Math.floor(score), 16, 16);
+    ctx.font = '14px sans-serif';
+    ctx.fillText('回避: ' + dodgeCount, 16, 42);
+  }
+
+  function drawPlayfield() {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // 背景描画のグラデーションが fillStyle に残ったままだと iOS Safari で
+    // 絵文字が描画されない（architecture.md 原則 4）。必ず単色に戻す。
+    ctx.fillStyle = '#ffffff';
+
+    for (var i = 0; i < obstacles.length; i++) {
+      var o = obstacles[i];
+      ctx.font = OBSTACLE_FONT_SIZE + 'px ' + EMOJI_FONT_STACK;
+      ctx.fillText(o.emoji, o.x, o.y);
+    }
+
+    ctx.font = PLAYER_FONT_SIZE + 'px ' + EMOJI_FONT_STACK;
+    ctx.fillText(PLAYER_EMOJI, player.x, player.y);
+
+    drawHud();
+  }
+
+  function drawTitleScreen() {
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.font = 'bold 30px sans-serif';
+    ctx.fillText('絵文字避けゲー', cssWidth / 2, cssHeight * 0.32);
+
+    ctx.font = '48px ' + EMOJI_FONT_STACK;
+    ctx.fillText('🏃 💨 🪨', cssWidth / 2, cssHeight * 0.48);
+
+    ctx.font = '22px sans-serif';
+    ctx.fillText('タップしてスタート', cssWidth / 2, cssHeight * 0.66);
+
+    ctx.font = '16px sans-serif';
+    ctx.fillText('ドラッグで左右に移動', cssWidth / 2, cssHeight * 0.74);
+  }
+
+  function drawRoundedRect(context, x, y, width, height, radius) {
+    context.beginPath();
+    context.moveTo(x + radius, y);
+    context.arcTo(x + width, y, x + width, y + height, radius);
+    context.arcTo(x + width, y + height, x, y + height, radius);
+    context.arcTo(x, y + height, x, y, radius);
+    context.arcTo(x, y, x + width, y, radius);
+    context.closePath();
+  }
+
+  function drawGameOverScreen() {
+    ctx.fillStyle = 'rgba(8, 10, 24, 0.72)';
+    ctx.fillRect(0, 0, cssWidth, cssHeight);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.font = 'bold 32px sans-serif';
+    ctx.fillText('ゲームオーバー', cssWidth / 2, cssHeight * 0.3);
+
+    ctx.font = '24px sans-serif';
+    ctx.fillText('スコア: ' + Math.floor(score), cssWidth / 2, cssHeight * 0.4);
+
+    ctx.font = '16px sans-serif';
+    ctx.fillText('回避数: ' + dodgeCount, cssWidth / 2, cssHeight * 0.47);
+
+    var rect = getRetryButtonRect();
+    ctx.fillStyle = '#ff6b6b';
+    drawRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, 16);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('もういちど', cssWidth / 2, rect.y + rect.height / 2);
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, cssWidth, cssHeight);
+    drawBackground();
+
+    if (state === STATE.TITLE) {
+      drawTitleScreen();
+    } else if (state === STATE.PLAYING) {
+      drawPlayfield();
+    } else if (state === STATE.GAMEOVER) {
+      drawPlayfield();
+      drawGameOverScreen();
+    }
+  }
+
+  // ==========================================================================
+  // メインループ
+  // ==========================================================================
+
+  var lastFrameTime = 0;
+
+  function frame(timestamp) {
+    if (!lastFrameTime) {
+      lastFrameTime = timestamp;
+    }
+    var dt = Math.min(MAX_DELTA_TIME, (timestamp - lastFrameTime) / 1000);
+    lastFrameTime = timestamp;
+
+    update(dt);
+    render();
+
+    requestAnimationFrame(frame);
+  }
+
+  // ==========================================================================
+  // 初期化
+  // ==========================================================================
+
+  resizeCanvas();
+  resetGame();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
